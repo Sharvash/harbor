@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/docker/distribution"
 	"github.com/opencontainers/go-digest"
@@ -211,6 +212,102 @@ func (p *proxyControllerTestSuite) TestUseLocalManifest_DigestInCacheWithoutCont
 	_, man, err := p.ctr.UseLocalManifest(ctx, art, p.remote, p.proj)
 	p.True(errors.IsRateLimitError(err))
 	p.Nil(man)
+}
+
+type cacheHandlerMock struct {
+	called chan lib.ArtifactInfo
+}
+
+func (h *cacheHandlerMock) CacheContent(_ context.Context, _ string, _ distribution.Manifest, art lib.ArtifactInfo, _ RemoteInterface, _ string) {
+	h.called <- art
+}
+
+// prepareCachedManifestList caches a manifest list for the tag pull tests and returns the
+// handler which receives the manifest list when it is pushed to local again
+func (p *proxyControllerTestSuite) prepareCachedManifestList(repo, dig string) *cacheHandlerMock {
+	ctx := context.Background()
+	contentType := "application/vnd.docker.distribution.manifest.list.v2+json"
+	content := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[]}`)
+	art := lib.ArtifactInfo{Repository: repo, Digest: dig}
+	c, err := libCache.New("memory")
+	p.Require().NoError(err)
+	p.Require().NoError(c.Save(ctx, manifestListKey(repo, art), content))
+	p.Require().NoError(c.Save(ctx, manifestListContentTypeKey(repo, art), contentType))
+	handler := &cacheHandlerMock{called: make(chan lib.ArtifactInfo, 1)}
+	ctr := p.ctr.(*controller)
+	ctr.cache = c
+	ctr.handlerRegistry = map[string]ManifestCacheHandler{contentType: handler}
+	origin := copyContext
+	copyContext = func(ctx context.Context) context.Context { return ctx }
+	p.T().Cleanup(func() { copyContext = origin })
+	p.remote.On("ManifestExist", mock.Anything, mock.Anything).Return(true, &distribution.Descriptor{Digest: digest.Digest(dig)}, nil)
+	return handler
+}
+
+// The manifest list is cached but the tag is not in local, for example because the core was
+// restarted before the manifest list was pushed: it is served from cache and pushed again
+func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_RepushWhenNotTagged() {
+	repo := "library/hello-world"
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	handler := p.prepareCachedManifestList(repo, dig)
+	p.local.On("GetManifest", mock.Anything, mock.Anything).Return(nil, nil)
+
+	result, man, err := p.ctr.UseLocalManifest(context.Background(), lib.ArtifactInfo{Repository: repo, Tag: "latest"}, p.remote, p.proj)
+	p.Require().NoError(err)
+	p.True(result)
+	p.Require().NotNil(man)
+	p.Equal(dig, man.Digest)
+	select {
+	case art := <-handler.called:
+		p.Equal(lib.ArtifactInfo{Repository: repo, Tag: "latest", Digest: dig}, art)
+	case <-time.After(5 * time.Second):
+		p.Fail("the manifest list was not pushed to local again")
+	}
+}
+
+// The tag points to an outdated artifact: the manifest list is pushed again
+func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_RepushWhenTagOutdated() {
+	repo := "library/hello-world"
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	handler := p.prepareCachedManifestList(repo, dig)
+	outdated := &artifact.Artifact{}
+	outdated.Digest = "sha256:92c7f9c92844bbbb5d0a101b22f7c2a7949e40f8ea90c8b3bc396879d95e899a"
+	p.local.On("GetManifest", mock.Anything, mock.Anything).Return(outdated, nil)
+
+	result, _, err := p.ctr.UseLocalManifest(context.Background(), lib.ArtifactInfo{Repository: repo, Tag: "latest"}, p.remote, p.proj)
+	p.Require().NoError(err)
+	p.True(result)
+	select {
+	case <-handler.called:
+	case <-time.After(5 * time.Second):
+		p.Fail("the manifest list was not pushed to local again")
+	}
+}
+
+// The tag points to the local copy of the manifest list, either with the upstream digest or
+// with the trimmed one: nothing is pushed
+func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_NoRepushWhenTagged() {
+	repo := "library/hello-world"
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	trimmedDig := "sha256:92c7f9c92844bbbb5d0a101b22f7c2a7949e40f8ea90c8b3bc396879d95e899a"
+	for _, localDig := range []string{dig, trimmedDig} {
+		p.SetupTest()
+		handler := p.prepareCachedManifestList(repo, dig)
+		p.Require().NoError(p.ctr.(*controller).cache.Save(context.Background(), TrimmedManifestlist+dig, trimmedDig))
+		tagged := &artifact.Artifact{}
+		tagged.Digest = localDig
+		p.local.On("GetManifest", mock.Anything, mock.Anything).Return(tagged, nil)
+
+		result, man, err := p.ctr.UseLocalManifest(context.Background(), lib.ArtifactInfo{Repository: repo, Tag: "latest"}, p.remote, p.proj)
+		p.Require().NoError(err)
+		p.True(result)
+		p.Require().NotNil(man)
+		select {
+		case <-handler.called:
+			p.Failf("unexpected push", "the manifest list tagged with %v was pushed to local again", localDig)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_True() {

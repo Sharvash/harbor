@@ -50,6 +50,10 @@ const (
 // it is a variable so that the unit tests do not have to wait for it
 var sleepIntervalSec = 20
 
+// copyContext creates the context for the background push, it is a variable so that the unit
+// tests do not need a database
+var copyContext = orm.Copy
+
 var (
 	// Ctl is a global proxy controller instance
 	ctl  Controller
@@ -232,7 +236,54 @@ func (c *controller) UseLocalManifest(ctx context.Context, art lib.ArtifactInfo,
 		return false, nil, nil
 	}
 	log.Debugf("Get the manifest list with key=cache:%v", manifestListKey(art.Repository, art))
+	if len(art.Tag) > 0 && c.manifestListNotTagged(ctx, a, string(desc.Digest)) {
+		c.repushManifestList(ctx, art, content, contentType, remote)
+	}
 	return true, &ManifestList{content, string(desc.Digest), contentType}, nil
+}
+
+// manifestListNotTagged returns true when a, the local artifact the tag points to, is not the
+// local copy of the manifest list with the digest upstreamDigest in the remote registry
+func (c *controller) manifestListNotTagged(ctx context.Context, a *artifact.Artifact, upstreamDigest string) bool {
+	if a == nil {
+		return true
+	}
+	if a.Digest == upstreamDigest {
+		return false
+	}
+	// the local copy has another digest when it contains only the pulled platforms
+	var trimmedDigest string
+	if err := c.cache.Fetch(ctx, TrimmedManifestlist+upstreamDigest, &trimmedDigest); err != nil {
+		if !errors.Is(err, cache.ErrNotFound) {
+			log.Errorf("Failed to get the trimmed digest of the manifest list from cache, error: %v", err)
+			return false
+		}
+		return true
+	}
+	return a.Digest != trimmedDigest
+}
+
+// repushManifestList pushes the cached manifest list to local again in background. As long as
+// the manifest list is cached it is served from the cache and ProxyManifest is not called, so
+// nothing else retries the push when it did not complete, for example because the core was
+// restarted while it was waiting for the manifests, and the tag stays missing in local.
+func (c *controller) repushManifestList(ctx context.Context, art lib.ArtifactInfo, content []byte, contentType string, remote RemoteInterface) {
+	man, _, err := distribution.UnmarshalManifest(contentType, content)
+	if err != nil {
+		log.Errorf("failed to unmarshal the cached manifest list %v:%v, error: %v", art.Repository, art.Digest, err)
+		return
+	}
+	// only one push for the same manifest list and tag at the same time
+	key := "repush:" + art.Repository + ":" + art.Digest + ":" + art.Tag
+	if !inflightChecker.addRequest(key) {
+		return
+	}
+	log.Infof("The manifest list %v:%v is cached but not tagged in local, push it again, digest: %v", art.Repository, art.Tag, art.Digest)
+	bCtx := copyContext(ctx)
+	go func() {
+		defer inflightChecker.removeRequest(key)
+		c.waitAndPushManifest(bCtx, GetRemoteRepo(art), man, art, contentType, remote)
+	}()
 }
 
 // cachedManifestList returns the original manifest list cached for the digest of art, nil when
