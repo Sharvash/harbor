@@ -27,7 +27,8 @@ import (
 	"github.com/goharbor/harbor/src/controller/artifact"
 	"github.com/goharbor/harbor/src/controller/blob"
 	"github.com/goharbor/harbor/src/lib"
-	_ "github.com/goharbor/harbor/src/lib/cache"
+	libCache "github.com/goharbor/harbor/src/lib/cache"
+	_ "github.com/goharbor/harbor/src/lib/cache/memory"
 	"github.com/goharbor/harbor/src/lib/errors"
 	proModels "github.com/goharbor/harbor/src/pkg/project/models"
 	testproxy "github.com/goharbor/harbor/src/testing/controller/proxy"
@@ -150,6 +151,66 @@ func (p *proxyControllerTestSuite) TestUseLocalManifest_429ToLocal() {
 	result, _, err := p.ctr.UseLocalManifest(ctx, art, p.remote, p.proj)
 	p.Assert().Nil(err)
 	p.Assert().True(result)
+}
+
+// A manifest list pulled by its upstream digest is served from the cache without any request
+// to the remote registry, the mock fails the test when ManifestExist is called
+func (p *proxyControllerTestSuite) TestUseLocalManifest_DigestFromCache() {
+	ctx := context.Background()
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	art := lib.ArtifactInfo{Repository: "library/hello-world", Digest: dig}
+	content := []byte(`{"schemaVersion":2}`)
+	contentType := "application/vnd.oci.image.index.v1+json"
+	c, err := libCache.New("memory")
+	p.Require().NoError(err)
+	p.Require().NoError(c.Save(ctx, manifestListKey(art.Repository, art), content))
+	p.Require().NoError(c.Save(ctx, manifestListContentTypeKey(art.Repository, art), contentType))
+	p.ctr.(*controller).cache = c
+	p.local.On("GetManifest", mock.Anything, mock.Anything).Return(nil, nil)
+
+	result, man, err := p.ctr.UseLocalManifest(ctx, art, p.remote, p.proj)
+	p.Require().NoError(err)
+	p.True(result)
+	p.Require().NotNil(man)
+	p.Equal(content, man.Content)
+	p.Equal(dig, man.Digest)
+	p.Equal(contentType, man.ContentType)
+	p.remote.AssertNotCalled(p.T(), "ManifestExist", mock.Anything, mock.Anything)
+}
+
+// Without the cached manifest list the remote registry is still checked and its error is returned
+func (p *proxyControllerTestSuite) TestUseLocalManifest_DigestNotInCache() {
+	ctx := context.Background()
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	art := lib.ArtifactInfo{Repository: "library/hello-world", Digest: dig}
+	c, err := libCache.New("memory")
+	p.Require().NoError(err)
+	p.ctr.(*controller).cache = c
+	p.local.On("GetManifest", mock.Anything, mock.Anything).Return(nil, nil)
+	p.remote.On("ManifestExist", mock.Anything, mock.Anything).Return(false, nil, errors.New("too many requests").WithCode(errors.RateLimitCode))
+
+	result, man, err := p.ctr.UseLocalManifest(ctx, art, p.remote, p.proj)
+	p.True(errors.IsRateLimitError(err))
+	p.False(result)
+	p.Nil(man)
+	p.remote.AssertCalled(p.T(), "ManifestExist", mock.Anything, mock.Anything)
+}
+
+// The cached content without its content type cannot be served
+func (p *proxyControllerTestSuite) TestUseLocalManifest_DigestInCacheWithoutContentType() {
+	ctx := context.Background()
+	dig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	art := lib.ArtifactInfo{Repository: "library/hello-world", Digest: dig}
+	c, err := libCache.New("memory")
+	p.Require().NoError(err)
+	p.Require().NoError(c.Save(ctx, manifestListKey(art.Repository, art), []byte(`{"schemaVersion":2}`)))
+	p.ctr.(*controller).cache = c
+	p.local.On("GetManifest", mock.Anything, mock.Anything).Return(nil, nil)
+	p.remote.On("ManifestExist", mock.Anything, mock.Anything).Return(false, nil, errors.New("too many requests").WithCode(errors.RateLimitCode))
+
+	_, man, err := p.ctr.UseLocalManifest(ctx, art, p.remote, p.proj)
+	p.True(errors.IsRateLimitError(err))
+	p.Nil(man)
 }
 
 func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_True() {

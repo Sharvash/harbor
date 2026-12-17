@@ -178,6 +178,15 @@ func (c *controller) UseLocalManifest(ctx context.Context, art lib.ArtifactInfo,
 	if a != nil && len(art.Digest) > 0 {
 		return true, nil, nil
 	}
+	// Pull by digest when the manifest list is not in local but its original content is cached.
+	// The local copy of a manifest list usually has another digest because it contains only the
+	// pulled platforms. A digest is immutable, so there is no need to check the remote registry,
+	// and the pull keeps working when the remote registry is unavailable or rate limited.
+	if a == nil && len(art.Digest) > 0 {
+		if man := c.cachedManifestList(ctx, art); man != nil {
+			return true, man, nil
+		}
+	}
 
 	remoteRepo := GetRemoteRepo(art)
 	exist, desc, err := remote.ManifestExist(remoteRepo, getReference(art)) // HEAD
@@ -221,6 +230,40 @@ func (c *controller) UseLocalManifest(ctx context.Context, art lib.ArtifactInfo,
 	}
 	log.Debugf("Get the manifest list with key=cache:%v", manifestListKey(art.Repository, art))
 	return true, &ManifestList{content, string(desc.Digest), contentType}, nil
+}
+
+// cachedManifestList returns the original manifest list cached for the digest of art, nil when
+// it is not cached. It renews the expiration of the cache, so that a manifest list which is
+// pulled by digest regularly stays available.
+func (c *controller) cachedManifestList(ctx context.Context, art lib.ArtifactInfo) *ManifestList {
+	if c.cache == nil || len(art.Digest) == 0 {
+		return nil
+	}
+	var content []byte
+	var contentType string
+	key := manifestListKey(art.Repository, art)
+	contentTypeKey := manifestListContentTypeKey(art.Repository, art)
+	if err := c.cache.Fetch(ctx, key, &content); err != nil {
+		if !errors.Is(err, cache.ErrNotFound) {
+			log.Errorf("Failed to get manifest list from cache, error: %v", err)
+		}
+		return nil
+	}
+	if err := c.cache.Fetch(ctx, contentTypeKey, &contentType); err != nil {
+		log.Debugf("failed to get the manifest list content type, not use local. error:%v", err)
+		return nil
+	}
+	if len(content) == 0 || len(contentType) == 0 {
+		return nil
+	}
+	if err := c.cache.Save(ctx, contentTypeKey, contentType, manifestListCacheInterval); err != nil {
+		log.Warningf("failed to renew the manifest list content type in cache, error: %v", err)
+	}
+	if err := c.cache.Save(ctx, key, content, manifestListCacheInterval); err != nil {
+		log.Warningf("failed to renew the manifest list in cache, error: %v", err)
+	}
+	log.Debugf("Get the manifest list with key=cache:%v, skip the remote registry", key)
+	return &ManifestList{content, art.Digest, contentType}
 }
 
 func manifestListKey(repo string, art lib.ArtifactInfo) string {
