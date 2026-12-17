@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/docker/distribution"
@@ -86,18 +85,19 @@ func (m *ManifestListCache) CacheContent(ctx context.Context, _ string, man dist
 	if err := m.cache.Save(ctx, key, payload, manifestListCacheInterval); err != nil {
 		log.Errorf("failed to cache payload, error %v", err)
 	}
-	if err := m.push(ctx, art.Repository, getReference(art), man); err != nil {
+	if err := m.push(ctx, art, man); err != nil {
 		log.Errorf("error when push manifest list to local :%v", err)
 	}
 }
 
 // cacheTrimmedDigest - cache the change Trimmed Digest for controller.EnsureTag when digest is changed
-func (m *ManifestListCache) cacheTrimmedDigest(ctx context.Context, newDig string) {
-	if m.cache == nil {
+// originDig is the digest of the manifest list in the upstream registry, it must be passed explicitly:
+// the artifact info in the context comes from the client request and has no digest when pulling by tag
+func (m *ManifestListCache) cacheTrimmedDigest(ctx context.Context, originDig string, newDig string) {
+	if m.cache == nil || len(originDig) == 0 {
 		return
 	}
-	art := lib.GetArtifactInfo(ctx)
-	key := TrimmedManifestlist + string(art.Digest)
+	key := TrimmedManifestlist + originDig
 	err := m.cache.Save(ctx, key, newDig)
 	if err != nil {
 		log.Warningf("failed to cache the trimmed manifest, err %v", err)
@@ -125,15 +125,18 @@ func (m *ManifestListCache) updateManifestList(ctx context.Context, repo string,
 	return nil, fmt.Errorf("current manifest list type is unknown, manifest type[%T], content [%+v]", manifest, manifest)
 }
 
-func (m *ManifestListCache) push(ctx context.Context, repo, reference string, man distribution.Manifest) error {
+// push pushes the manifest list to the local registry, art.Digest is the digest of the manifest list
+// in the upstream registry, art.Tag is the tag requested by the client, it is empty when pulling by digest
+func (m *ManifestListCache) push(ctx context.Context, art lib.ArtifactInfo, man distribution.Manifest) error {
+	repo := art.Repository
 	// For manifest list, it might include some different manifest
 	// it will wait and check for 30 mins, if all depend manifests are ready then push it
 	// if time exceed, then push a updated manifest list which contains existing manifest
 	var newMan distribution.Manifest
 	var err error
 	for range maxManifestListWait {
-		log.Debugf("waiting for the manifest ready, repo %v, tag:%v", repo, reference)
-		time.Sleep(sleepIntervalSec * time.Second)
+		log.Debugf("waiting for the manifest ready, repo %v, reference:%v", repo, getReference(art))
+		time.Sleep(time.Duration(sleepIntervalSec) * time.Second)
 		newMan, err = m.updateManifestList(ctx, repo, man)
 		if err != nil {
 			return err
@@ -151,32 +154,39 @@ func (m *ManifestListCache) push(ctx context.Context, repo, reference string, ma
 		return err
 	}
 	log.Debugf("The manifest list payload: %v", string(pl))
-	newDig := digest.FromBytes(pl)
-	m.cacheTrimmedDigest(ctx, string(newDig))
-	// Because the manifest list maybe updated, need to recheck if it is exist in local
-	art := lib.ArtifactInfo{Repository: repo, Tag: reference}
-	a, err := m.local.GetManifest(ctx, art)
+	newDig := string(digest.FromBytes(pl))
+	m.cacheTrimmedDigest(ctx, art.Digest, newDig)
+
+	// Because the manifest list maybe updated, it is always pushed to its actual digest
+	a, err := m.local.GetManifest(ctx, lib.ArtifactInfo{Repository: repo, Digest: newDig})
 	if err != nil {
 		return err
 	}
-	if a != nil && a.Digest == string(newDig) {
-		return nil
+	if a == nil {
+		if err := m.local.PushManifest(repo, newDig, newMan); err != nil {
+			log.Errorf("failed to push manifest list, error: %v", err)
+			return err
+		}
 	}
-	// when pushing with digest, should push to its actual digest
-	if strings.HasPrefix(reference, "sha256:") {
-		reference = string(newDig)
+	// The digest of the manifest list might differ from the one in the upstream registry, so
+	// controller.EnsureTag is not always able to find it, tag it here when it is pulled by tag
+	if len(art.Tag) > 0 {
+		tagged, err := m.local.GetManifest(ctx, lib.ArtifactInfo{Repository: repo, Tag: art.Tag})
+		if err != nil {
+			return err
+		}
+		if tagged == nil || tagged.Digest != newDig {
+			if err := m.local.PushManifest(repo, art.Tag, newMan); err != nil {
+				log.Errorf("failed to push manifest list with tag %v, error: %v", art.Tag, err)
+				return err
+			}
+		}
 	}
-	err = m.local.PushManifest(repo, reference, newMan)
-	if err != nil {
-		log.Errorf("failed to push manifest list, error: %v", err)
-		return err
-	}
-	log.Debugf("push manifest list successfully, repository: %v, reference: %v, digest: %v", repo, reference, newDig)
+	log.Debugf("push manifest list successfully, repository: %v, tag: %v, digest: %v", repo, art.Tag, newDig)
 	log.Debug("update artifact pull time to avoid it is removed by GC before the manifest list is pushed to local")
-	artForPullTime := art
-	artForPullTime.Digest = reference
+	artForPullTime := lib.ArtifactInfo{Repository: repo, Digest: newDig, Tag: art.Tag}
 	if err := m.local.UpdatePullTime(ctx, artForPullTime); err != nil {
-		log.Errorf("failed to update pull time for artifact %v:%v, error: %v", artForPullTime.Repository, reference, err)
+		log.Errorf("failed to update pull time for artifact %v:%v, error: %v", artForPullTime.Repository, newDig, err)
 	}
 	return nil
 }
@@ -190,7 +200,7 @@ type ManifestCache struct {
 func (m *ManifestCache) CacheContent(ctx context.Context, remoteRepo string, man distribution.Manifest, art lib.ArtifactInfo, r RemoteInterface, _ string) {
 	var waitBlobs []distribution.Descriptor
 	for n := range maxManifestWait {
-		time.Sleep(sleepIntervalSec * time.Second)
+		time.Sleep(time.Duration(sleepIntervalSec) * time.Second)
 		waitBlobs = m.local.CheckDependencies(ctx, art.Repository, man)
 		if len(waitBlobs) == 0 {
 			break

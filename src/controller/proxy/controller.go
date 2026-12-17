@@ -42,10 +42,13 @@ const (
 	// wait more time than manifest (maxManifestWait) because manifest list depends on manifest ready
 	maxManifestListWait = 20
 	maxManifestWait     = 10
-	sleepIntervalSec    = 20
 	// keep manifest list in cache for one week
 	manifestListCacheInterval = 7 * 24 * 60 * 60 * time.Second
 )
+
+// sleepIntervalSec is the interval in seconds between the checks of the manifest dependencies,
+// it is a variable so that the unit tests do not have to wait for it
+var sleepIntervalSec = 20
 
 var (
 	// Ctl is a global proxy controller instance

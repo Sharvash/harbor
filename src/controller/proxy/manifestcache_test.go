@@ -28,6 +28,8 @@ import (
 
 	"github.com/goharbor/harbor/src/controller/artifact"
 	"github.com/goharbor/harbor/src/lib"
+	libCache "github.com/goharbor/harbor/src/lib/cache"
+	_ "github.com/goharbor/harbor/src/lib/cache/memory"
 	"github.com/goharbor/harbor/src/testing/mock"
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -61,6 +63,8 @@ type CacheTestSuite struct {
 }
 
 func (suite *CacheTestSuite) SetupSuite() {
+	// do not wait between the checks of the manifest dependencies
+	sleepIntervalSec = 0
 	suite.local = localInterfaceMock{}
 	suite.mListCache = &ManifestListCache{local: &suite.local}
 	suite.mCache = &ManifestCache{local: &suite.local}
@@ -172,8 +176,94 @@ func (suite *CacheTestSuite) TestPushManifestList() {
 	suite.local.On("PushManifest", repo, mock.Anything, mock.Anything).Return(nil)
 	suite.local.On("UpdatePullTime", ctx, mock.Anything).Return(nil)
 
-	err = suite.mListCache.push(ctx, "library/hello-world", string(originDigest), manList)
+	err = suite.mListCache.push(ctx, lib.ArtifactInfo{Repository: repo, Digest: string(originDigest)}, manList)
 	suite.Require().Nil(err)
+}
+
+// newTestManifestList returns a manifest list with two platforms and the digests of its manifests
+func newTestManifestList() (*manifestlist.DeserializedManifestList, string, string) {
+	amdDig := "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b"
+	armDig := "sha256:92c7f9c92844bbbb5d0a101b22f7c2a7949e40f8ea90c8b3bc396879d95e899a"
+	descriptors := []manifestlist.ManifestDescriptor{
+		{
+			Descriptor: distribution.Descriptor{Digest: digest.Digest(amdDig), Size: 3253, MediaType: schema2.MediaTypeManifest},
+			Platform:   manifestlist.PlatformSpec{Architecture: "amd64", OS: "linux"},
+		}, {
+			Descriptor: distribution.Descriptor{Digest: digest.Digest(armDig), Size: 3253, MediaType: schema2.MediaTypeManifest},
+			Platform:   manifestlist.PlatformSpec{Architecture: "arm", OS: "linux"},
+		},
+	}
+	manList, err := manifestlist.FromDescriptors(descriptors)
+	if err != nil {
+		panic(err)
+	}
+	return manList, amdDig, armDig
+}
+
+// When pulling by tag only one platform is cached, so the manifest list pushed to local is trimmed
+// and its digest differs from the upstream one. The trimmed digest must be cached with the upstream
+// digest as the key and the trimmed manifest list must be tagged.
+func (suite *CacheTestSuite) TestPushManifestListByTag() {
+	repo := "library/hello-world"
+	// the artifact info in the context is the one of the client request, it has no digest
+	ctx := lib.WithArtifactInfo(context.Background(), lib.ArtifactInfo{Repository: repo, Tag: "latest"})
+	manList, amdDig, _ := newTestManifestList()
+	_, payload, err := manList.Payload()
+	suite.Require().NoError(err)
+	originDigest := string(digest.FromBytes(payload))
+
+	trimmed, err := manifestlist.FromDescriptors(manList.Manifests[:1])
+	suite.Require().NoError(err)
+	_, trimmedPayload, err := trimmed.Payload()
+	suite.Require().NoError(err)
+	trimmedDigest := string(digest.FromBytes(trimmedPayload))
+	suite.Require().NotEqual(originDigest, trimmedDigest)
+
+	local := &localInterfaceMock{}
+	defer local.AssertExpectations(suite.T())
+	cache, err := libCache.New("memory")
+	suite.Require().NoError(err)
+	mListCache := &ManifestListCache{local: local, cache: cache}
+
+	local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Digest: amdDig}).Return(&artifact.Artifact{}, nil)
+	local.On("GetManifest", ctx, mock.Anything).Return(nil, nil)
+	local.On("PushManifest", repo, trimmedDigest, mock.Anything).Once().Return(nil)
+	local.On("PushManifest", repo, "latest", mock.Anything).Once().Return(nil)
+	local.On("UpdatePullTime", ctx, lib.ArtifactInfo{Repository: repo, Digest: trimmedDigest, Tag: "latest"}).Once().Return(nil)
+
+	err = mListCache.push(ctx, lib.ArtifactInfo{Repository: repo, Digest: originDigest, Tag: "latest"}, manList)
+	suite.Require().NoError(err)
+
+	var cached string
+	suite.Require().NoError(cache.Fetch(ctx, TrimmedManifestlist+originDigest, &cached))
+	suite.Equal(trimmedDigest, cached)
+	suite.False(cache.Contains(ctx, TrimmedManifestlist), "the trimmed digest must not be cached with an empty upstream digest")
+}
+
+// When the manifest list is already in local with the same digest and tag, nothing is pushed
+func (suite *CacheTestSuite) TestPushManifestListByTagAlreadyTagged() {
+	repo := "library/hello-world"
+	ctx := context.Background()
+	manList, amdDig, armDig := newTestManifestList()
+	_, payload, err := manList.Payload()
+	suite.Require().NoError(err)
+	originDigest := string(digest.FromBytes(payload))
+
+	local := &localInterfaceMock{}
+	defer local.AssertExpectations(suite.T())
+	mListCache := &ManifestListCache{local: local}
+
+	local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Digest: amdDig}).Return(&artifact.Artifact{}, nil)
+	local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Digest: armDig}).Return(&artifact.Artifact{}, nil)
+	existing := &artifact.Artifact{}
+	existing.Digest = originDigest
+	local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Digest: originDigest}).Return(existing, nil)
+	local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Tag: "latest"}).Return(existing, nil)
+	local.On("UpdatePullTime", ctx, mock.Anything).Once().Return(nil)
+
+	err = mListCache.push(ctx, lib.ArtifactInfo{Repository: repo, Digest: originDigest, Tag: "latest"}, manList)
+	suite.Require().NoError(err)
+	local.AssertNotCalled(suite.T(), "PushManifest", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *CacheTestSuite) TestManifestCache_CacheContent() {
