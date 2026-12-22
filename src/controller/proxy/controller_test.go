@@ -293,7 +293,7 @@ func (p *proxyControllerTestSuite) TestUseLocalManifestWithTag_NoRepushWhenTagge
 	for _, localDig := range []string{dig, trimmedDig} {
 		p.SetupTest()
 		handler := p.prepareCachedManifestList(repo, dig)
-		p.Require().NoError(p.ctr.(*controller).cache.Save(context.Background(), TrimmedManifestlist+dig, trimmedDig))
+		p.Require().NoError(p.ctr.(*controller).cache.Save(context.Background(), trimmedManifestListKey(repo, dig), trimmedDig))
 		tagged := &artifact.Artifact{}
 		tagged.Digest = localDig
 		p.local.On("GetManifest", mock.Anything, mock.Anything).Return(tagged, nil)

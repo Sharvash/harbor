@@ -93,11 +93,11 @@ func (m *ManifestListCache) CacheContent(ctx context.Context, _ string, man dist
 // cacheTrimmedDigest - cache the change Trimmed Digest for controller.EnsureTag when digest is changed
 // originDig is the digest of the manifest list in the upstream registry, it must be passed explicitly:
 // the artifact info in the context comes from the client request and has no digest when pulling by tag
-func (m *ManifestListCache) cacheTrimmedDigest(ctx context.Context, originDig string, newDig string) {
+func (m *ManifestListCache) cacheTrimmedDigest(ctx context.Context, repo, originDig, newDig string) {
 	if m.cache == nil || len(originDig) == 0 {
 		return
 	}
-	key := TrimmedManifestlist + originDig
+	key := trimmedManifestListKey(repo, originDig)
 	err := m.cache.Save(ctx, key, newDig)
 	if err != nil {
 		log.Warningf("failed to cache the trimmed manifest, err %v", err)
@@ -155,7 +155,7 @@ func (m *ManifestListCache) push(ctx context.Context, art lib.ArtifactInfo, man 
 	}
 	log.Debugf("The manifest list payload: %v", string(pl))
 	newDig := string(digest.FromBytes(pl))
-	m.cacheTrimmedDigest(ctx, art.Digest, newDig)
+	m.cacheTrimmedDigest(ctx, repo, art.Digest, newDig)
 
 	// Because the manifest list maybe updated, it is always pushed to its actual digest
 	a, err := m.local.GetManifest(ctx, lib.ArtifactInfo{Repository: repo, Digest: newDig})

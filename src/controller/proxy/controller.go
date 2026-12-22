@@ -107,7 +107,7 @@ func ControllerInstance() Controller {
 func (c *controller) EnsureTag(ctx context.Context, art lib.ArtifactInfo, tagName string) error {
 	// search the digest in cache and query with trimmed digest
 	var trimmedDigest string
-	err := c.cache.Fetch(ctx, TrimmedManifestlist+art.Digest, &trimmedDigest)
+	err := c.cache.Fetch(ctx, trimmedManifestListKey(art.Repository, art.Digest), &trimmedDigest)
 	if errors.Is(err, cache.ErrNotFound) { // nolint:revive
 		// skip to update digest, continue
 	} else if err != nil {
@@ -236,15 +236,15 @@ func (c *controller) UseLocalManifest(ctx context.Context, art lib.ArtifactInfo,
 		return false, nil, nil
 	}
 	log.Debugf("Get the manifest list with key=cache:%v", manifestListKey(art.Repository, art))
-	if len(art.Tag) > 0 && c.manifestListNotTagged(ctx, a, string(desc.Digest)) {
+	if len(art.Tag) > 0 && c.manifestListNotTagged(ctx, a, art.Repository, string(desc.Digest)) {
 		c.repushManifestList(ctx, art, content, contentType, remote)
 	}
 	return true, &ManifestList{content, string(desc.Digest), contentType}, nil
 }
 
-// manifestListNotTagged returns true when a, the local artifact the tag points to, is not the
-// local copy of the manifest list with the digest upstreamDigest in the remote registry
-func (c *controller) manifestListNotTagged(ctx context.Context, a *artifact.Artifact, upstreamDigest string) bool {
+// manifestListNotTagged returns true when a, the local artifact the tag in repo points to, is not
+// the local copy of the manifest list with the digest upstreamDigest in the remote registry
+func (c *controller) manifestListNotTagged(ctx context.Context, a *artifact.Artifact, repo, upstreamDigest string) bool {
 	if a == nil {
 		return true
 	}
@@ -253,7 +253,7 @@ func (c *controller) manifestListNotTagged(ctx context.Context, a *artifact.Arti
 	}
 	// the local copy has another digest when it contains only the pulled platforms
 	var trimmedDigest string
-	if err := c.cache.Fetch(ctx, TrimmedManifestlist+upstreamDigest, &trimmedDigest); err != nil {
+	if err := c.cache.Fetch(ctx, trimmedManifestListKey(repo, upstreamDigest), &trimmedDigest); err != nil {
 		if !errors.Is(err, cache.ErrNotFound) {
 			log.Errorf("Failed to get the trimmed digest of the manifest list from cache, error: %v", err)
 			return false

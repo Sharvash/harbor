@@ -235,9 +235,43 @@ func (suite *CacheTestSuite) TestPushManifestListByTag() {
 	suite.Require().NoError(err)
 
 	var cached string
-	suite.Require().NoError(cache.Fetch(ctx, TrimmedManifestlist+originDigest, &cached))
+	suite.Require().NoError(cache.Fetch(ctx, trimmedManifestListKey(repo, originDigest), &cached))
 	suite.Equal(trimmedDigest, cached)
-	suite.False(cache.Contains(ctx, TrimmedManifestlist), "the trimmed digest must not be cached with an empty upstream digest")
+	suite.False(cache.Contains(ctx, trimmedManifestListKey(repo, "")), "the trimmed digest must not be cached with an empty upstream digest")
+}
+
+// The same manifest list can be cached in several repositories with different platforms, so the
+// trimmed digest of one repository must not replace the trimmed digest of another one
+func (suite *CacheTestSuite) TestPushManifestListSameDigestInTwoRepositories() {
+	ctx := context.Background()
+	manList, amdDig, armDig := newTestManifestList()
+	_, payload, err := manList.Payload()
+	suite.Require().NoError(err)
+	originDigest := string(digest.FromBytes(payload))
+	cache, err := libCache.New("memory")
+	suite.Require().NoError(err)
+
+	trimmedDigests := map[string]string{}
+	for repo, platform := range map[string]string{"dockerhub/library/python": amdDig, "ecr-public/docker/library/python": armDig} {
+		local := &localInterfaceMock{}
+		local.On("GetManifest", ctx, lib.ArtifactInfo{Repository: repo, Digest: platform}).Return(&artifact.Artifact{}, nil)
+		local.On("GetManifest", ctx, mock.Anything).Return(nil, nil)
+		local.On("PushManifest", repo, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			if ref := args.String(1); ref != "latest" {
+				trimmedDigests[repo] = ref
+			}
+		}).Return(nil)
+		local.On("UpdatePullTime", ctx, mock.Anything).Return(nil)
+		mListCache := &ManifestListCache{local: local, cache: cache}
+		suite.Require().NoError(mListCache.push(ctx, lib.ArtifactInfo{Repository: repo, Digest: originDigest, Tag: "latest"}, manList))
+	}
+
+	suite.Require().Len(trimmedDigests, 2)
+	for repo, expected := range trimmedDigests {
+		var cached string
+		suite.Require().NoError(cache.Fetch(ctx, trimmedManifestListKey(repo, originDigest), &cached))
+		suite.Equal(expected, cached, repo)
+	}
 }
 
 // When the manifest list is already in local with the same digest and tag, nothing is pushed

@@ -36,6 +36,13 @@ import (
 // TrimmedManifestlist - key prefix for trimmed manifest
 const TrimmedManifestlist = "trimmedmanifestlist:"
 
+// trimmedManifestListKey returns the cache key of the digest of the local copy of a manifest list.
+// It includes the repository, because the same manifest list can be cached in several repositories
+// with different platforms, so its local copies have different digests
+func trimmedManifestListKey(repo, upstreamDigest string) string {
+	return TrimmedManifestlist + repo + ":" + upstreamDigest
+}
+
 // localInterface defines operations related to local repo under proxy mode
 type localInterface interface {
 	// BlobExist check if the blob exist in local repo
