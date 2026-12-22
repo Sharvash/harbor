@@ -274,6 +274,22 @@ func (suite *CacheTestSuite) TestPushManifestListSameDigestInTwoRepositories() {
 	}
 }
 
+// A client may request only the manifest list and never pull a platform, it is not an error
+func (suite *CacheTestSuite) TestPushManifestListWithoutPulledPlatforms() {
+	repo := "library/hello-world"
+	ctx := context.Background()
+	manList, _, _ := newTestManifestList()
+	local := &localInterfaceMock{}
+	local.On("GetManifest", ctx, mock.Anything).Return(nil, nil)
+	cache, err := libCache.New("memory")
+	suite.Require().NoError(err)
+	mListCache := &ManifestListCache{local: local, cache: cache}
+
+	err = mListCache.push(ctx, lib.ArtifactInfo{Repository: repo, Digest: "sha256:1a9ec845ee94c202b2d5da74a24f0ed2058318bfa9879fa541efaecba272e86b", Tag: "latest"}, manList)
+	suite.Require().NoError(err)
+	local.AssertNotCalled(suite.T(), "PushManifest", mock.Anything, mock.Anything, mock.Anything)
+}
+
 // When the manifest list is already in local with the same digest and tag, nothing is pushed
 func (suite *CacheTestSuite) TestPushManifestListByTagAlreadyTagged() {
 	repo := "library/hello-world"

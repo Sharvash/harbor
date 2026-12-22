@@ -28,7 +28,6 @@ import (
 
 	"github.com/goharbor/harbor/src/lib"
 	libCache "github.com/goharbor/harbor/src/lib/cache"
-	libErrors "github.com/goharbor/harbor/src/lib/errors"
 	"github.com/goharbor/harbor/src/lib/log"
 )
 
@@ -146,7 +145,10 @@ func (m *ManifestListCache) push(ctx context.Context, art lib.ArtifactInfo, man 
 		}
 	}
 	if len(newMan.References()) == 0 {
-		return libErrors.New("manifest list doesn't contain any pushed manifest")
+		// the client requested only the manifest list and did not pull any platform, there is nothing
+		// to push, a later pull by tag pushes the cached manifest list again
+		log.Debugf("no manifest of the manifest list is in local, skip to push it, repo %v, reference:%v", repo, getReference(art))
+		return nil
 	}
 	_, pl, err := newMan.Payload()
 	if err != nil {
